@@ -234,6 +234,15 @@ st.markdown(
         padding-top: 0.1rem;
         margin-bottom: 0.5rem;
     }
+    /* Hide fullscreen control only inside Image Gallery cards */
+    [class*="st-key-gallery_card_"] [data-testid="stElementToolbar"],
+    [class*="st-key-gallery_card_"] button[title="View fullscreen"],
+    [class*="st-key-gallery_card_"] button[title="Fullscreen"],
+    [class*="st-key-gallery_card_"] button[aria-label="View fullscreen"],
+    [class*="st-key-gallery_card_"] button[aria-label="Fullscreen"] {
+        display: none !important;
+    }
+
     @media (prefers-reduced-motion: reduce) {
         [data-testid="stMetric"], [data-testid="stDataFrame"],
         [class*="st-key-gallery_card_"],
