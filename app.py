@@ -515,7 +515,6 @@ if files and results and results["signature"] == signature:
         ]
         if gallery_indices:
             st.subheader("Image Gallery")
-            st.write("Prediksi kedua model langsung ditampilkan pada setiap foto. Gunakan halaman untuk melihat foto lainnya.")
 
             page_size = 12
             page_count = (len(gallery_indices) + page_size - 1) // page_size
@@ -537,7 +536,6 @@ if files and results and results["signature"] == signature:
                         show_gallery_item(files[i], rows[i], i)
 
             with st.expander("Inspect Image", expanded=False):
-                st.write("Pemeriksaan foto secara rinci bersifat opsional. Semua hasil sudah tersedia pada tabel dan galeri.")
                 selected_index = st.selectbox(
                     "Select Image",
                     options=gallery_indices,
