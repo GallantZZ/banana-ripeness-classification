@@ -39,6 +39,8 @@ MAX_CAMERA_PREDICTIONS = 3
 
 
 class LatestCameraFrame:
+    session_version = 1
+
     def __init__(self):
         self.component_key = f"banana_live_camera_{uuid4().hex}"
         self._lock = Lock()
@@ -594,6 +596,25 @@ def sync_camera_capture(frames):
         frames.stop()
 
 
+def retire_camera_session(frames):
+    frames.reset()
+    retired_key = st.session_state.get("retired_camera_key")
+    if retired_key is not None:
+        st.session_state.pop(retired_key, None)
+    st.session_state["retired_camera_key"] = frames.component_key
+
+
+def get_camera_session():
+    frames = st.session_state.get("live_camera_frames")
+    if getattr(frames, "session_version", None) == LatestCameraFrame.session_version:
+        return frames
+    if frames is not None:
+        retire_camera_session(frames)
+    frames = LatestCameraFrame()
+    st.session_state["live_camera_frames"] = frames
+    return frames
+
+
 def show_live_camera():
     try:
         from streamlit_webrtc import webrtc_streamer
@@ -606,9 +627,7 @@ def show_live_camera():
         st.error("Model MobileNetV2 untuk kamera belum ditemukan.")
         return
 
-    if "live_camera_frames" not in st.session_state:
-        st.session_state["live_camera_frames"] = LatestCameraFrame()
-    frames = st.session_state["live_camera_frames"]
+    frames = get_camera_session()
 
     install_camera_styles()
     with st.container(key="camera_workspace"):
@@ -954,11 +973,7 @@ if camera_tab.open:
 else:
     closed_camera = st.session_state.pop("live_camera_frames", None)
     if closed_camera is not None:
-        closed_camera.reset()
-        retired_key = st.session_state.get("retired_camera_key")
-        if retired_key is not None:
-            st.session_state.pop(retired_key, None)
-        st.session_state["retired_camera_key"] = closed_camera.component_key
+        retire_camera_session(closed_camera)
     st.session_state["upload_tab_active"] = True
     with upload_tab:
         show_upload(available_models)
