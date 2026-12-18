@@ -4,9 +4,11 @@ import io
 import os
 from concurrent.futures import ThreadPoolExecutor
 from html import escape
+from ipaddress import ip_address
 from pathlib import Path
 from threading import BoundedSemaphore, Lock
 from time import perf_counter
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 import numpy as np
@@ -556,6 +558,20 @@ def poll_camera_prediction(frames, model, segmenter, worker):
         frames.next_prediction_at = now + CAMERA_UPDATE_SECONDS
 
 
+def camera_url_needs_https(url):
+    if not url:
+        return False
+    origin = urlsplit(url)
+    if origin.scheme != "http" or not origin.hostname:
+        return False
+    if origin.hostname == "localhost" or origin.hostname.endswith(".localhost"):
+        return False
+    try:
+        return not ip_address(origin.hostname).is_loopback
+    except ValueError:
+        return True
+
+
 def show_live_camera():
     try:
         from streamlit_webrtc import webrtc_streamer
@@ -576,17 +592,31 @@ def show_live_camera():
     with st.container(key="camera_workspace"):
         preview, results = st.columns([1.5, 1], gap="large")
         with preview:
+            if camera_url_needs_https(getattr(st.context, "url", None)):
+                st.warning("Akses kamera membutuhkan HTTPS saat dibuka dari HP.")
             status = st.empty()
             with st.container(key="camera_preview"):
                 camera = webrtc_streamer(
                     key=frames.component_key,
                     media_stream_constraints={
                         "video": {
-                            "width": {"ideal": 512, "max": 640},
-                            "height": {"ideal": 384, "max": 480},
-                            "frameRate": {"ideal": 12, "max": 15},
+                            "facingMode": {"ideal": "environment"},
+                            "width": {"ideal": 512},
+                            "height": {"ideal": 384},
+                            "frameRate": {"ideal": 12},
                         },
                         "audio": False,
+                    },
+                    video_html_attrs={
+                        "autoPlay": True,
+                        "playsInline": True,
+                        "muted": True,
+                        "controls": True,
+                        "style": {"width": "100%"},
+                    },
+                    translations={
+                        "device_access_denied": "Izin kamera ditolak. Izinkan kamera di pengaturan situs browser.",
+                        "device_not_available": "Kamera tidak tersedia. Pilih kamera lain atau tutup aplikasi yang sedang memakainya.",
                     },
                     video_frame_callback=frames.receive,
                     on_video_ended=frames.clear_frames,
