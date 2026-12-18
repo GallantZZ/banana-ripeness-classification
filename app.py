@@ -2,17 +2,24 @@ import csv
 import hashlib
 import io
 import os
+from concurrent.futures import ThreadPoolExecutor
 from html import escape
 from pathlib import Path
+from threading import BoundedSemaphore, Lock
+from time import perf_counter
+from uuid import uuid4
 
 import numpy as np
 import pandas as pd
 import streamlit as st
 from PIL import Image, ImageOps, UnidentifiedImageError
 
+from camera_tracking import draw_camera_overlay, track_bananas
+from camera_ui import install_camera_styles, show_camera_predictions, show_camera_status
+
 
 st.set_page_config(
-    page_title="Banana Ripeness Classification",
+    page_title="Klasifikasi Kematangan Pisang",
     page_icon="🍌",
     layout="wide",
 )
@@ -24,6 +31,104 @@ MODEL_NAMES = ("ResNet50", "MobileNetV2")
 IMG_SIZE = 224
 CONTENT_SIZE = 192
 STAGES = [f"Stage {i}" for i in range(1, 7)]
+CAMERA_UPDATE_SECONDS = 2.5
+CAMERA_SCAN_SECONDS = 0.35
+MAX_CAMERA_PREDICTIONS = 3
+
+
+class LatestCameraFrame:
+    def __init__(self):
+        self.component_key = f"banana_live_camera_{uuid4().hex}"
+        self._lock = Lock()
+        self._frame = None
+        self._overlay = {}
+        self._overlay_at = 0.0
+        self._capturing = False
+        self.detection_task = None
+        self.prediction_task = None
+        self.tracks = None
+        self.current_image = None
+        self.detection_at = 0.0
+        self.detection_error = False
+        self.prediction_error = False
+        self.visit = 0
+        self.next_number = 1
+        self.results = {}
+        self.next_prediction_at = 0.0
+
+    def start(self):
+        with self._lock:
+            self._capturing = True
+
+    def clear_frames(self):
+        with self._lock:
+            self._capturing = False
+            self._frame = None
+            self._overlay = {}
+
+    def receive(self, frame):
+        with self._lock:
+            if self._capturing:
+                self._frame = frame
+            tracks = self._overlay if perf_counter() - self._overlay_at <= 1.5 else {}
+        return draw_camera_overlay(frame, tracks)
+
+    def take(self):
+        with self._lock:
+            frame = self._frame
+            self._frame = None
+        return frame
+
+    def update_detection(self, boxes, image=None):
+        previous = self.tracks or {}
+        if boxes:
+            tracks, self.next_number = track_bananas(boxes, previous, self.next_number)
+        else:
+            tracks = None if boxes is None else {}
+            self.next_number = 1
+        if previous and not tracks:
+            self.visit += 1
+        active_numbers = sorted(tracks or {})[:MAX_CAMERA_PREDICTIONS]
+        self.detection_at = perf_counter()
+        if active_numbers != sorted(previous)[:MAX_CAMERA_PREDICTIONS]:
+            self.next_prediction_at = self.detection_at + CAMERA_UPDATE_SECONDS
+            self.prediction_error = False
+        self.results = {number: self.results[number] for number in active_numbers if number in self.results}
+        self.tracks = tracks
+        self.current_image = image if tracks else None
+        with self._lock:
+            self._overlay = tracks or {}
+            self._overlay_at = self.detection_at
+
+    def reset(self):
+        self.clear_frames()
+        if self.detection_task is not None:
+            self.detection_task.cancel()
+        if self.prediction_task is not None:
+            self.prediction_task[1].cancel()
+        self.detection_task = None
+        self.prediction_task = None
+        self.detection_error = False
+        self.prediction_error = False
+        self.update_detection(None)
+        self.results = {}
+
+
+class CameraWorker:
+    def __init__(self, name):
+        self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix=name)
+        self._available = BoundedSemaphore(1)
+
+    def submit(self, function, *args):
+        if not self._available.acquire(blocking=False):
+            return None
+        try:
+            future = self._executor.submit(function, *args)
+        except RuntimeError:
+            self._available.release()
+            raise
+        future.add_done_callback(lambda _: self._available.release())
+        return future
 
 
 def find_models():
@@ -51,19 +156,34 @@ def load_classifier(model_path, model_stamp):
     return tf.keras.models.load_model(model_path, compile=False)
 
 
+def load_classifiers(models, names):
+    return {
+        name: load_classifier(str(models[name]), models[name].stat().st_mtime_ns)
+        for name in names
+    }
+
+
 @st.cache_resource(show_spinner="Preparing image processing...")
-def load_segmenter():
+def load_segmenter(model_name="u2net"):
+    from onnxruntime import GraphOptimizationLevel, SessionOptions
     from rembg import new_session
 
-    return new_session("u2net", providers=["CPUExecutionProvider"])
+    options = SessionOptions()
+    options.intra_op_num_threads = min(2 if model_name == "u2netp" else 4, os.cpu_count() or 1)
+    options.inter_op_num_threads = 1
+    options.graph_optimization_level = GraphOptimizationLevel.ORT_ENABLE_EXTENDED
+    options.add_session_config_entry("session.intra_op.allow_spinning", "0")
+    return new_session(model_name, sess_opts=options, providers=["CPUExecutionProvider"])
 
 
-def segment_image(original):
+def segment_image(original, segmenter=None):
     from rembg import remove
 
     image = ImageOps.exif_transpose(original).convert("RGB")
     image.thumbnail((1600, 1600))
-    return remove(image, session=load_segmenter()).convert("RGBA")
+    if segmenter is None:
+        segmenter = load_segmenter()
+    return remove(image, session=segmenter).convert("RGBA")
 
 
 def prepare_canvas(masked_image):
@@ -115,6 +235,14 @@ def predict_image(prepared_image, model_name, model):
     if scores.shape != (6,) or not np.all(np.isfinite(scores)):
         raise ValueError("Hasil model tidak sesuai enam kelas")
     return scores
+
+
+def record_model_scores(row, name, scores):
+    stage_idx = int(np.argmax(scores))
+    row[f"{name} Stage"] = STAGES[stage_idx]
+    row[f"{name} Score (%)"] = round(float(scores[stage_idx]) * 100, 2)
+    for i, score in enumerate(scores, start=1):
+        row[f"{name} Stage {i} (%)"] = round(float(score) * 100, 2)
 
 
 def current_signature(files, models):
@@ -234,7 +362,6 @@ st.markdown(
         padding-top: 0.1rem;
         margin-bottom: 0.5rem;
     }
-    /* Hide fullscreen control only inside Image Gallery cards */
     [class*="st-key-gallery_card_"] [data-testid="stElementToolbar"],
     [class*="st-key-gallery_card_"] button[title="View fullscreen"],
     [class*="st-key-gallery_card_"] button[title="Fullscreen"],
@@ -312,253 +439,469 @@ def processing_indicator(active_step):
     return '<div class="processing-track">' + "".join(pills) + "</div>"
 
 
-def show_model_results(row):
-    first, second = st.columns(2, gap="medium")
-    for column, name in zip((first, second), MODEL_NAMES):
+def show_model_results(row, model_names=MODEL_NAMES):
+    columns = st.columns(len(model_names), gap="medium")
+    for column, name in zip(columns, model_names):
         with column:
             with st.container(border=True):
                 st.markdown(f"**{name}**")
                 st.metric("Ripeness Stage", row[f"{name} Stage"])
                 st.metric("Model Score", f'{row[f"{name} Score (%)"]:.2f}%')
-    if row["Comparison"] == "Match":
+    if len(model_names) == 1:
+        return
+    if row["ResNet50 Stage"] == row["MobileNetV2 Stage"]:
         st.caption("Kedua model menghasilkan prediksi tingkat kematangan yang sama.")
     else:
         st.caption("Kedua model menghasilkan prediksi tingkat kematangan yang berbeda.")
 
 
-st.title("Banana Ripeness Classification")
-st.write("Unggah satu atau beberapa foto untuk membandingkan hasil ResNet50 dan MobileNetV2.")
+@st.cache_resource(show_spinner="Menyiapkan deteksi pisang…")
+def load_banana_detector():
+    from banana_detector import BananaDetector
 
-available_models = find_models()
-missing_models = [name for name in MODEL_NAMES if name not in available_models]
-if missing_models:
-    st.error("File model belum ditemukan: " + ", ".join(f"{name}.keras" for name in missing_models))
-    st.write("Letakkan kedua model pada folder `models` atau `Modeling Results`.")
-    st.code(str(MODEL_DIR), language=None)
-    st.stop()
+    return BananaDetector()
 
-files = st.file_uploader(
-    "Upload Images",
-    type=["jpg", "jpeg", "png", "webp"],
-    accept_multiple_files=True,
-)
 
-signature = current_signature(files, available_models) if files else None
-if files:
-    st.caption(f"{len(files)} image(s) selected")
-run = st.button("Analyze Images", type="primary", disabled=not files)
+@st.cache_resource(show_spinner="Menyiapkan MobileNetV2…")
+def load_live_mobilenet(model_path):
+    from live_classifier import LiveMobileNet
 
-progress_area = st.empty()
-phase_area = st.empty()
+    return LiveMobileNet(model_path)
 
-previous_results = st.session_state.get("analysis_results")
-if not run and files and previous_results and previous_results["signature"] == signature:
-    previous_rows = previous_results["rows"]
-    previous_successes = sum(row.get("Status") == "Berhasil" for row in previous_rows)
-    progress_area.progress(
-        1.0,
-        text=f"Analysis complete · {previous_successes} of {len(previous_rows)} images successful",
-    )
-    phase_area.markdown(processing_indicator(3), unsafe_allow_html=True)
 
-if run:
-    rows = []
-    total = len(files)
-    progress = progress_area.progress(0.0, text="Loading models...")
-    phase_area.markdown(processing_indicator(0), unsafe_allow_html=True)
-    try:
-        loaded_models = {
-            name: load_classifier(
-                str(available_models[name]),
-                available_models[name].stat().st_mtime_ns,
-            )
-            for name in MODEL_NAMES
-        }
-        progress.progress(0.0, text="Preparing image processing...")
-        load_segmenter()
-    except Exception as exc:
-        phase_area.empty()
-        st.error(f"Model tidak dapat dimuat: {exc}")
-        st.stop()
+@st.cache_resource
+def camera_workers():
+    return CameraWorker("banana-detection"), CameraWorker("ripeness-prediction")
 
-    for index, file in enumerate(files):
-        row = {"File Name": file.name}
+
+def detect_camera_frame(frame, detector):
+    image = frame.to_image()
+    boxes = detector.detect(image)
+    return boxes, image if boxes else None
+
+
+def crop_banana(image, box):
+    left, top, right, bottom = box
+    x_margin = (right - left) * 0.12
+    y_margin = (bottom - top) * 0.12
+    return image.crop((
+        max(0, int((left - x_margin) * image.width)),
+        max(0, int((top - y_margin) * image.height)),
+        min(image.width, int((right + x_margin) * image.width) + 1),
+        min(image.height, int((bottom + y_margin) * image.height) + 1),
+    ))
+
+
+def analyze_camera_frame(image, tracks, model, segmenter):
+    predictions = {}
+    for number, box in tracks:
+        crop = crop_banana(image, box)
+        segmented = segment_image(crop, segmenter)
         try:
-            phase_area.markdown(processing_indicator(0), unsafe_allow_html=True)
-            progress.progress(
-                index / total,
-                text=f"Preparing image {index + 1} of {total}",
-            )
-            original = Image.open(io.BytesIO(file.getvalue()))
-            original.load()
-            masked = segment_image(original)
-            prepared = prepare_canvas(masked)
+            prepared = prepare_canvas(segmented)
+        except ValueError:
+            prepared = prepare_canvas(crop)
+        scores = model.predict(prepared)
+        index = int(np.argmax(scores))
+        predictions[number] = (STAGES[index], round(float(scores[index]) * 100, 2))
+    return predictions
 
-            phase_area.markdown(processing_indicator(1), unsafe_allow_html=True)
-            progress.progress(
-                (index + 1 / 3) / total,
-                text=f"Running ResNet50 · image {index + 1} of {total}",
-            )
-            scores_resnet = predict_image(prepared, "ResNet50", loaded_models["ResNet50"])
 
-            phase_area.markdown(processing_indicator(2), unsafe_allow_html=True)
-            progress.progress(
-                (index + 2 / 3) / total,
-                text=f"Running MobileNetV2 · image {index + 1} of {total}",
-            )
-            scores_mobile = predict_image(prepared, "MobileNetV2", loaded_models["MobileNetV2"])
-
-            for name, scores in (
-                ("ResNet50", scores_resnet),
-                ("MobileNetV2", scores_mobile),
-            ):
-                stage_idx = int(np.argmax(scores))
-                row[f"{name} Stage"] = STAGES[stage_idx]
-                row[f"{name} Score (%)"] = round(float(scores[stage_idx]) * 100, 2)
-                for i, score in enumerate(scores, start=1):
-                    row[f"{name} Stage {i} (%)"] = round(float(score) * 100, 2)
-            row["Comparison"] = (
-                "Match" if row["ResNet50 Stage"] == row["MobileNetV2 Stage"]
-                else "Different"
-            )
-            row["Status"] = "Berhasil"
-        except (UnidentifiedImageError, OSError, ValueError, RuntimeError) as exc:
-            row.update({"Comparison": "", "Status": f"Gagal: {exc}"})
-        except Exception as exc:
-            row.update({"Comparison": "", "Status": f"Gagal: {exc}"})
-        rows.append(row)
-        progress.progress(
-            (index + 1) / total,
-            text=f"Processed {index + 1} of {total} images",
-        )
-
-    success_count = sum(row.get("Status") == "Berhasil" for row in rows)
-    progress.progress(
-        1.0,
-        text=f"Analysis complete · {success_count} of {total} images successful",
-    )
-    phase_area.markdown(processing_indicator(3), unsafe_allow_html=True)
-    st.session_state["analysis_results"] = {"signature": signature, "rows": rows}
-
-results = st.session_state.get("analysis_results")
-if files and results and results["signature"] == signature:
-    rows = results["rows"]
-    successful_indices = [
-        i for i, row in enumerate(rows)
-        if row.get("Status") == "Berhasil"
-    ]
-    matches = sum(rows[i]["Comparison"] == "Match" for i in successful_indices)
-    differences = sum(rows[i]["Comparison"] == "Different" for i in successful_indices)
-
-    st.subheader("Analysis Results")
-
-    if len(files) == 1:
-        if successful_indices:
-            left, right = st.columns([1, 1.5], gap="large")
-            with left:
-                st.image(
-                    display_image_in_frame(files[0], width=720, height=480),
-                    caption=files[0].name,
-                    use_container_width=True,
-                )
-            with right:
-                show_model_results(rows[0])
+def poll_camera_detection(frames, detector, worker):
+    task = frames.detection_task
+    if task is not None and task.done():
+        frames.detection_task = None
+        try:
+            frames.update_detection(*task.result())
+        except Exception:
+            frames.detection_error = True
+            frames.update_detection(None)
         else:
-            st.error(rows[0]["Status"])
-    else:
-        summary = st.columns(3, gap="medium")
-        summary[0].metric("Images Analyzed", f"{len(successful_indices)} / {len(rows)}")
-        summary[1].metric("Matching Predictions", matches)
-        summary[2].metric("Different Predictions", differences)
+            frames.detection_error = False
 
-        filter_choice = st.segmented_control(
-            "Prediction Filter",
-            options=["All Results", "Matching Predictions", "Different Predictions"],
-            default="All Results",
-            key="prediction_filter",
-        )
-        selected_files = st.multiselect(
-            "Search File Name",
-            options=list(range(len(rows))),
-            format_func=lambda i: f"{i + 1}. {rows[i]['File Name']}",
-            placeholder="Type part of a file name to see suggestions...",
-            help="Ketik sebagian nama foto. Pilih satu atau beberapa hasil yang muncul untuk menyaring tabel dan galeri.",
-            key=f"file_suggestions_{hashlib.sha256(repr(signature).encode()).hexdigest()[:12]}",
-        )
-        if filter_choice == "Matching Predictions":
-            shown_indices = [i for i, row in enumerate(rows) if row.get("Comparison") == "Match"]
-        elif filter_choice == "Different Predictions":
-            shown_indices = [i for i, row in enumerate(rows) if row.get("Comparison") == "Different"]
-        else:
-            shown_indices = list(range(len(rows)))
-        if selected_files:
-            selected_set = set(selected_files)
-            shown_indices = [i for i in shown_indices if i in selected_set]
+    if frames.tracks and perf_counter() - frames.detection_at > 1.5:
+        frames.update_detection(None)
+    if frames.detection_task is None:
+        frame = frames.take()
+        if frame is not None:
+            frames.detection_task = worker.submit(detect_camera_frame, frame, detector)
 
-        display_fields = [
-            "File Name", "ResNet50 Stage", "ResNet50 Score (%)",
-            "MobileNetV2 Stage", "MobileNetV2 Score (%)", "Comparison", "Status",
-        ]
-        shown_rows = [
-            {field: rows[i].get(field, "") for field in display_fields}
-            for i in shown_indices
-        ]
-        st.dataframe(
-            pd.DataFrame(shown_rows, columns=display_fields),
-            hide_index=True,
-            use_container_width=True,
-        )
-        st.caption(f"Showing {len(shown_indices)} of {len(rows)} images")
 
-        gallery_indices = [
-            i for i in shown_indices if rows[i].get("Status") == "Berhasil"
-        ]
-        if gallery_indices:
-            st.subheader("Image Gallery")
-
-            page_size = 12
-            page_count = (len(gallery_indices) + page_size - 1) // page_size
-            if page_count > 1:
-                page = st.selectbox(
-                    "Gallery Page",
-                    options=list(range(1, page_count + 1)),
-                    key=f"gallery_page_{filter_choice}",
-                    format_func=lambda p: f"Page {p} of {page_count}",
-                )
+def poll_camera_prediction(frames, model, segmenter, worker):
+    active_numbers = sorted(frames.tracks or {})[:MAX_CAMERA_PREDICTIONS]
+    task = frames.prediction_task
+    if task is not None and task[1].done():
+        frames.prediction_task = None
+        visit, future = task
+        if frames.visit == visit:
+            try:
+                predictions = future.result()
+            except Exception:
+                frames.prediction_error = True
             else:
-                page = 1
+                frames.prediction_error = False
+                for number in active_numbers:
+                    if number in predictions:
+                        frames.results[number] = predictions[number]
 
-            page_indices = gallery_indices[(page - 1) * page_size : page * page_size]
-            for offset in range(0, len(page_indices), 3):
-                columns = st.columns(3, gap="medium")
-                for column, i in zip(columns, page_indices[offset:offset + 3]):
-                    with column:
-                        show_gallery_item(files[i], rows[i], i)
+    now = perf_counter()
+    if frames.current_image is None or frames.prediction_task is not None or now < frames.next_prediction_at:
+        return
 
-            with st.expander("Inspect Image", expanded=False):
-                selected_index = st.selectbox(
-                    "Select Image",
-                    options=gallery_indices,
-                    format_func=lambda i: f"{i + 1}. {rows[i]['File Name']}",
+    tracks = tuple((number, frames.tracks[number]) for number in active_numbers)
+    future = worker.submit(analyze_camera_frame, frames.current_image, tracks, model, segmenter)
+    if future is not None:
+        frames.current_image = None
+        frames.prediction_task = (frames.visit, future)
+        frames.next_prediction_at = now + CAMERA_UPDATE_SECONDS
+
+
+def show_live_camera():
+    try:
+        from streamlit_webrtc import webrtc_streamer
+    except ImportError:
+        st.error("Kamera live membutuhkan streamlit-webrtc. Jalankan `pip install -r requirements.txt`.")
+        return
+
+    mobilenet_path = MODEL_DIR / "MobileNetV2.tflite"
+    if not mobilenet_path.is_file():
+        st.error("Model MobileNetV2 untuk kamera belum ditemukan.")
+        return
+
+    if "live_camera_frames" not in st.session_state:
+        st.session_state["live_camera_frames"] = LatestCameraFrame()
+    frames = st.session_state["live_camera_frames"]
+
+    install_camera_styles()
+    with st.container(key="camera_workspace"):
+        preview, results = st.columns([1.5, 1], gap="large")
+        with preview:
+            status = st.empty()
+            with st.container(key="camera_preview"):
+                camera = webrtc_streamer(
+                    key=frames.component_key,
+                    media_stream_constraints={
+                        "video": {
+                            "width": {"ideal": 512, "max": 640},
+                            "height": {"ideal": 384, "max": 480},
+                            "frameRate": {"ideal": 12, "max": 15},
+                        },
+                        "audio": False,
+                    },
+                    video_frame_callback=frames.receive,
+                    on_video_ended=frames.clear_frames,
+                    async_processing=False,
+                    media_toggle_controls=False,
                 )
-                photo_col, result_col = st.columns([1, 1.5], gap="large")
-                with photo_col:
+            st.caption("Posisikan pisang di dalam panduan tengah agar terlihat jelas.")
+
+        with results, st.container(key="camera_results"):
+            st.subheader("Prediksi kamera")
+            st.caption("MobileNetV2 · Maksimal 3 hasil · Tahan posisi selama 2,5 detik.")
+
+            if not camera.state.playing:
+                frames.reset()
+                show_camera_status("idle", target=status)
+                return
+
+            frames.start()
+            show_camera_status("scanning", target=status)
+            try:
+                detector = load_banana_detector()
+                segmenter = load_segmenter("u2netp")
+                model = load_live_mobilenet(str(mobilenet_path))
+            except Exception as exc:
+                show_camera_status("error", target=status)
+                st.error(f"Pemrosesan kamera tidak dapat disiapkan. {exc}")
+                return
+            detection_worker, prediction_worker = camera_workers()
+
+            @st.fragment(run_every=CAMERA_SCAN_SECONDS)
+            def show_live_result():
+                poll_camera_detection(frames, detector, detection_worker)
+                poll_camera_prediction(frames, model, segmenter, prediction_worker)
+                if frames.detection_error:
+                    show_camera_status("error", target=status)
+                elif frames.tracks is None:
+                    show_camera_status("scanning", target=status)
+                elif not frames.tracks:
+                    show_camera_status("missing", target=status)
+                else:
+                    show_camera_status("detected", target=status)
+                    numbers = sorted(frames.tracks)[:MAX_CAMERA_PREDICTIONS]
+                    predictions = [
+                        (number, *frames.results.get(number, (None, None)))
+                        for number in numbers
+                    ]
+                    show_camera_predictions(predictions)
+                    if frames.prediction_error:
+                        st.warning("Kematangan pisang belum bisa diprediksi. Tahan posisi pisang sebentar.")
+
+            show_live_result()
+
+
+def discard_uploaded_photos():
+    from streamlit.runtime.scriptrunner import get_script_run_ctx
+
+    context = get_script_run_ctx()
+    if context is not None:
+        context.uploaded_file_mgr.remove_session_files(context.session_id)
+    st.session_state.pop("analysis_results", None)
+    st.session_state["photo_upload_key"] = f"uploaded_photos_{uuid4().hex}"
+
+
+def show_upload(available_models):
+    st.write("Unggah satu atau beberapa foto untuk membandingkan hasil ResNet50 dan MobileNetV2.")
+
+    missing_models = [name for name in MODEL_NAMES if name not in available_models]
+    if missing_models:
+        st.error("File model belum ditemukan: " + ", ".join(f"{name}.keras" for name in missing_models))
+        st.write("Letakkan kedua model pada folder `models` atau `Modeling Results`.")
+        st.code(str(MODEL_DIR), language=None)
+        return
+
+    files = st.file_uploader(
+        "Upload Images",
+        type=["jpg", "jpeg", "png", "webp"],
+        accept_multiple_files=True,
+        key=st.session_state.get("photo_upload_key", "uploaded_photos"),
+    )
+
+    signature = current_signature(files, available_models) if files else None
+    if files:
+        st.caption(f"{len(files)} image(s) selected")
+    analyze, clear = st.columns([1, 2])
+    with analyze:
+        run = st.button("Analyze Images", type="primary", disabled=not files)
+    if files:
+        with clear:
+            st.button("Hapus unggahan", on_click=discard_uploaded_photos)
+
+    progress_area = st.empty()
+    phase_area = st.empty()
+
+    previous_results = st.session_state.get("analysis_results")
+    if previous_results and previous_results["signature"] != signature:
+        st.session_state.pop("analysis_results", None)
+        previous_results = None
+    if not run and files and previous_results and previous_results["signature"] == signature:
+        previous_rows = previous_results["rows"]
+        previous_successes = sum(row.get("Status") == "Berhasil" for row in previous_rows)
+        progress_area.progress(
+            1.0,
+            text=f"Analysis complete · {previous_successes} of {len(previous_rows)} images successful",
+        )
+        phase_area.markdown(processing_indicator(3), unsafe_allow_html=True)
+
+    if run:
+        rows = []
+        total = len(files)
+        progress = progress_area.progress(0.0, text="Loading models...")
+        phase_area.markdown(processing_indicator(0), unsafe_allow_html=True)
+        try:
+            loaded_models = load_classifiers(available_models, MODEL_NAMES)
+            progress.progress(0.0, text="Preparing image processing...")
+            load_segmenter()
+        except Exception as exc:
+            phase_area.empty()
+            st.error(f"Model tidak dapat dimuat: {exc}")
+            return
+
+        for index, file in enumerate(files):
+            row = {"File Name": file.name}
+            try:
+                phase_area.markdown(processing_indicator(0), unsafe_allow_html=True)
+                progress.progress(
+                    index / total,
+                    text=f"Preparing image {index + 1} of {total}",
+                )
+                original = Image.open(io.BytesIO(file.getvalue()))
+                original.load()
+                masked = segment_image(original)
+                prepared = prepare_canvas(masked)
+
+                phase_area.markdown(processing_indicator(1), unsafe_allow_html=True)
+                progress.progress(
+                    (index + 1 / 3) / total,
+                    text=f"Running ResNet50 · image {index + 1} of {total}",
+                )
+                scores_resnet = predict_image(prepared, "ResNet50", loaded_models["ResNet50"])
+
+                phase_area.markdown(processing_indicator(2), unsafe_allow_html=True)
+                progress.progress(
+                    (index + 2 / 3) / total,
+                    text=f"Running MobileNetV2 · image {index + 1} of {total}",
+                )
+                scores_mobile = predict_image(prepared, "MobileNetV2", loaded_models["MobileNetV2"])
+
+                for name, scores in (
+                    ("ResNet50", scores_resnet),
+                    ("MobileNetV2", scores_mobile),
+                ):
+                    record_model_scores(row, name, scores)
+                row["Comparison"] = (
+                    "Match" if row["ResNet50 Stage"] == row["MobileNetV2 Stage"]
+                    else "Different"
+                )
+                row["Status"] = "Berhasil"
+            except (UnidentifiedImageError, OSError, ValueError, RuntimeError) as exc:
+                row.update({"Comparison": "", "Status": f"Gagal: {exc}"})
+            except Exception as exc:
+                row.update({"Comparison": "", "Status": f"Gagal: {exc}"})
+            rows.append(row)
+            progress.progress(
+                (index + 1) / total,
+                text=f"Processed {index + 1} of {total} images",
+            )
+
+        success_count = sum(row.get("Status") == "Berhasil" for row in rows)
+        progress.progress(
+            1.0,
+            text=f"Analysis complete · {success_count} of {total} images successful",
+        )
+        phase_area.markdown(processing_indicator(3), unsafe_allow_html=True)
+        st.session_state["analysis_results"] = {"signature": signature, "rows": rows}
+
+    results = st.session_state.get("analysis_results")
+    if files and results and results["signature"] == signature:
+        rows = results["rows"]
+        successful_indices = [
+            i for i, row in enumerate(rows)
+            if row.get("Status") == "Berhasil"
+        ]
+        matches = sum(rows[i]["Comparison"] == "Match" for i in successful_indices)
+        differences = sum(rows[i]["Comparison"] == "Different" for i in successful_indices)
+
+        st.subheader("Analysis Results")
+
+        if len(files) == 1:
+            if successful_indices:
+                left, right = st.columns([1, 1.5], gap="large")
+                with left:
                     st.image(
-                        display_image_in_frame(
-                            files[selected_index], width=720, height=480
-                        ),
-                        caption=files[selected_index].name,
+                        display_image_in_frame(files[0], width=720, height=480),
+                        caption=files[0].name,
                         use_container_width=True,
                     )
-                with result_col:
-                    show_model_results(rows[selected_index])
+                with right:
+                    show_model_results(rows[0])
+            else:
+                st.error(rows[0]["Status"])
         else:
-            st.info("Tidak ada foto yang sesuai dengan filter ini.")
+            summary = st.columns(3, gap="medium")
+            summary[0].metric("Images Analyzed", f"{len(successful_indices)} / {len(rows)}")
+            summary[1].metric("Matching Predictions", matches)
+            summary[2].metric("Different Predictions", differences)
 
-    st.download_button(
-        "Download CSV",
-        data=export_csv(rows),
-        file_name="banana_ripeness_comparison.csv",
-        mime="text/csv",
-        use_container_width=True,
-    )
+            filter_choice = st.segmented_control(
+                "Prediction Filter",
+                options=["All Results", "Matching Predictions", "Different Predictions"],
+                default="All Results",
+                key="prediction_filter",
+            )
+            selected_files = st.multiselect(
+                "Search File Name",
+                options=list(range(len(rows))),
+                format_func=lambda i: f"{i + 1}. {rows[i]['File Name']}",
+                placeholder="Type part of a file name to see suggestions...",
+                help="Ketik sebagian nama foto. Pilih satu atau beberapa hasil yang muncul untuk menyaring tabel dan galeri.",
+                key=f"file_suggestions_{hashlib.sha256(repr(signature).encode()).hexdigest()[:12]}",
+            )
+            if filter_choice == "Matching Predictions":
+                shown_indices = [i for i, row in enumerate(rows) if row.get("Comparison") == "Match"]
+            elif filter_choice == "Different Predictions":
+                shown_indices = [i for i, row in enumerate(rows) if row.get("Comparison") == "Different"]
+            else:
+                shown_indices = list(range(len(rows)))
+            if selected_files:
+                selected_set = set(selected_files)
+                shown_indices = [i for i in shown_indices if i in selected_set]
+
+            display_fields = [
+                "File Name", "ResNet50 Stage", "ResNet50 Score (%)",
+                "MobileNetV2 Stage", "MobileNetV2 Score (%)", "Comparison", "Status",
+            ]
+            shown_rows = [
+                {field: rows[i].get(field, "") for field in display_fields}
+                for i in shown_indices
+            ]
+            st.dataframe(
+                pd.DataFrame(shown_rows, columns=display_fields),
+                hide_index=True,
+                use_container_width=True,
+            )
+            st.caption(f"Showing {len(shown_indices)} of {len(rows)} images")
+
+            gallery_indices = [
+                i for i in shown_indices if rows[i].get("Status") == "Berhasil"
+            ]
+            if gallery_indices:
+                st.subheader("Image Gallery")
+
+                page_size = 12
+                page_count = (len(gallery_indices) + page_size - 1) // page_size
+                if page_count > 1:
+                    page = st.selectbox(
+                        "Gallery Page",
+                        options=list(range(1, page_count + 1)),
+                        key=f"gallery_page_{filter_choice}",
+                        format_func=lambda p: f"Page {p} of {page_count}",
+                    )
+                else:
+                    page = 1
+
+                page_indices = gallery_indices[(page - 1) * page_size : page * page_size]
+                for offset in range(0, len(page_indices), 3):
+                    columns = st.columns(3, gap="medium")
+                    for column, i in zip(columns, page_indices[offset:offset + 3]):
+                        with column:
+                            show_gallery_item(files[i], rows[i], i)
+
+                with st.expander("Inspect Image", expanded=False):
+                    selected_index = st.selectbox(
+                        "Select Image",
+                        options=gallery_indices,
+                        format_func=lambda i: f"{i + 1}. {rows[i]['File Name']}",
+                    )
+                    photo_col, result_col = st.columns([1, 1.5], gap="large")
+                    with photo_col:
+                        st.image(
+                            display_image_in_frame(
+                                files[selected_index], width=720, height=480
+                            ),
+                            caption=files[selected_index].name,
+                            use_container_width=True,
+                        )
+                    with result_col:
+                        show_model_results(rows[selected_index])
+            else:
+                st.info("Tidak ada foto yang sesuai dengan filter ini.")
+
+        st.download_button(
+            "Download CSV",
+            data=export_csv(rows),
+            file_name="banana_ripeness_comparison.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+
+st.title("Klasifikasi Kematangan Pisang")
+available_models = find_models()
+upload_tab, camera_tab = st.tabs(["Upload Foto", "Kamera Live"], on_change="rerun")
+if camera_tab.open:
+    if st.session_state.pop("upload_tab_active", False):
+        discard_uploaded_photos()
+    with camera_tab:
+        show_live_camera()
+else:
+    closed_camera = st.session_state.pop("live_camera_frames", None)
+    if closed_camera is not None:
+        closed_camera.reset()
+        retired_key = st.session_state.get("retired_camera_key")
+        if retired_key is not None:
+            st.session_state.pop(retired_key, None)
+        st.session_state["retired_camera_key"] = closed_camera.component_key
+    st.session_state["upload_tab_active"] = True
+    with upload_tab:
+        show_upload(available_models)
