@@ -46,6 +46,8 @@ class LatestCameraFrame:
         self._overlay = {}
         self._overlay_at = 0.0
         self._capturing = False
+        self._received_frame = False
+        self.start_interrupted = False
         self.detection_task = None
         self.prediction_task = None
         self.tracks = None
@@ -61,17 +63,29 @@ class LatestCameraFrame:
     def start(self):
         with self._lock:
             self._capturing = True
+            self.start_interrupted = False
 
-    def clear_frames(self):
+    def stop(self):
+        self.on_video_ended()
+        self.reset()
+
+    def clear_frames(self, track_interruption=False):
         with self._lock:
+            if track_interruption and self._capturing and not self._received_frame:
+                self.start_interrupted = True
             self._capturing = False
+            self._received_frame = False
             self._frame = None
             self._overlay = {}
+
+    def on_video_ended(self):
+        self.clear_frames(track_interruption=True)
 
     def receive(self, frame):
         with self._lock:
             if self._capturing:
                 self._frame = frame
+                self._received_frame = True
             tracks = self._overlay if perf_counter() - self._overlay_at <= 1.5 else {}
         return draw_camera_overlay(frame, tracks)
 
@@ -572,6 +586,14 @@ def camera_url_needs_https(url):
         return True
 
 
+def sync_camera_capture(frames):
+    state = st.session_state[frames.component_key].state
+    if state.playing or state.signalling:
+        frames.start()
+    else:
+        frames.stop()
+
+
 def show_live_camera():
     try:
         from streamlit_webrtc import webrtc_streamer
@@ -619,7 +641,8 @@ def show_live_camera():
                         "device_not_available": "Kamera tidak tersedia. Pilih kamera lain atau tutup aplikasi yang sedang memakainya.",
                     },
                     video_frame_callback=frames.receive,
-                    on_video_ended=frames.clear_frames,
+                    on_video_ended=frames.on_video_ended,
+                    on_change=lambda: sync_camera_capture(frames),
                     async_processing=False,
                     media_toggle_controls=False,
                 )
@@ -630,11 +653,15 @@ def show_live_camera():
             st.caption("MobileNetV2 · Maksimal 3 hasil · Tahan posisi selama 2,5 detik.")
 
             if not camera.state.playing:
-                frames.reset()
-                show_camera_status("idle", target=status)
+                if camera.state.signalling:
+                    status.info("Menghubungkan kamera…")
+                    return
+                if frames.start_interrupted:
+                    status.warning("Koneksi kamera berhenti sebelum video pertama diterima.")
+                else:
+                    show_camera_status("idle", target=status)
                 return
 
-            frames.start()
             show_camera_status("scanning", target=status)
             try:
                 detector = load_banana_detector()
