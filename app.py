@@ -1,3 +1,5 @@
+import base64
+import binascii
 import csv
 import hashlib
 import io
@@ -615,6 +617,283 @@ def get_camera_session():
     return frames
 
 
+def browser_camera_frame(key, model_path):
+    packet = getattr(st.session_state.get(key), "frame", None)
+    if not isinstance(packet, dict):
+        return
+    session, number, encoded = (packet.get(name) for name in ("session", "number", "image"))
+    if not isinstance(session, str) or len(session) != 36 or type(number) is not int:
+        return
+
+    previous = st.session_state.get("browser_camera_result", {})
+    if previous.get("session") == session and number <= previous.get("ack", 0):
+        return
+    result = {"session": session, "ack": number, "tracks": {}, "stages": {}, "status": "error"}
+    st.session_state["browser_camera_result"] = result
+    if not isinstance(encoded, str) or len(encoded) > 600_000:
+        return
+
+    _, worker = camera_workers()
+    try:
+        with Image.open(io.BytesIO(base64.b64decode(encoded, validate=True))) as source:
+            if source.format != "JPEG" or max(source.size) > 512:
+                return
+            image = source.convert("RGB")
+    except (binascii.Error, OSError, ValueError, Image.DecompressionBombError):
+        return
+
+    prior_tracks = previous.get("tracks", {}) if previous.get("session") == session else {}
+    try:
+        detector = load_banana_detector()
+        model = load_live_mobilenet(model_path)
+        segmenter = load_segmenter("u2netp")
+    except Exception:
+        return
+    work = worker.submit(predict_browser_image, image, prior_tracks, detector, model, segmenter)
+    if work is None:
+        if previous.get("session") == session:
+            st.session_state["browser_camera_result"] = {**previous, "ack": number}
+        else:
+            result["status"] = "scanning"
+        return
+    try:
+        tracks, stages = work.result()
+    except Exception:
+        return
+    result.update(tracks=tracks, stages=stages, status="detected" if tracks else "missing")
+
+
+def predict_browser_image(image, prior_tracks, detector, model, segmenter):
+    boxes = detector.detect(image)
+    if not boxes:
+        return {}, {}
+    tracks, _ = track_bananas(boxes, prior_tracks, max(prior_tracks, default=0) + 1)
+    selected = list(tracks.items())[:MAX_CAMERA_PREDICTIONS]
+    return tracks, analyze_camera_frame(image, selected, model, segmenter)
+
+
+def stop_browser_camera(key):
+    stopped = getattr(st.session_state.get(key), "stopped", None)
+    current = st.session_state.get("browser_camera_result", {})
+    if current.get("session") == stopped:
+        st.session_state.pop("browser_camera_result", None)
+
+
+BROWSER_CAMERA_HTML = """
+<div class="camera">
+    <div class="screen" hidden>
+        <video autoplay muted playsinline aria-label="Pratinjau kamera"></video>
+        <canvas aria-hidden="true"></canvas>
+    </div>
+    <p role="status" aria-live="polite">Kamera belum aktif.</p>
+    <button type="button">Start</button>
+</div>
+"""
+
+
+BROWSER_CAMERA_CSS = """
+.screen { position: relative; background: #142119; border-radius: 12px; overflow: hidden; }
+video { display: block; width: 100%; height: auto; }
+canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
+p { margin: 0.65rem 0; color: var(--st-text-color); }
+button {
+    background: #e7c88a; color: #142119; border: 0; border-radius: 0.45rem;
+    padding: 0.48rem 1rem; font: inherit; font-weight: 650; cursor: pointer;
+}
+"""
+
+
+BROWSER_CAMERA_JS = """
+const instances = new WeakMap();
+
+function makeCamera(root) {
+    const video = root.querySelector("video");
+    const screen = root.querySelector(".screen");
+    const overlay = root.querySelector("canvas");
+    const status = root.querySelector("p");
+    const button = root.querySelector("button");
+    const capture = document.createElement("canvas");
+    let stream, session, send, timer;
+    let number = 0, nextCapture = 0, waiting = false;
+
+    function draw(tracks = {}) {
+        const w = video.videoWidth, h = video.videoHeight;
+        if (!w || !h) return;
+        overlay.width = w;
+        overlay.height = h;
+        const ctx = overlay.getContext("2d");
+        ctx.strokeStyle = "#e7c88a";
+        ctx.lineWidth = Math.max(2, w / 240);
+        const corner = Math.min(w, h) * 0.06;
+        for (const [x, dx] of [[w * 0.16, 1], [w * 0.84, -1]]) {
+            for (const [y, dy] of [[h * 0.21, 1], [h * 0.79, -1]]) {
+                ctx.beginPath();
+                ctx.moveTo(x + corner * dx, y);
+                ctx.lineTo(x, y);
+                ctx.lineTo(x, y + corner * dy);
+                ctx.stroke();
+            }
+        }
+        ctx.font = `bold ${Math.max(12, w / 32)}px sans-serif`;
+        for (const [id, [l, t, r, b]] of Object.entries(tracks)) {
+            ctx.strokeStyle = "#61f08a";
+            ctx.strokeRect(l * w, t * h, (r - l) * w, (b - t) * h);
+            const label = `Pisang ${id}`, y = Math.max(0, t * h - 20);
+            ctx.fillStyle = "#61f08a";
+            ctx.fillRect(l * w, y, ctx.measureText(label).width + 8, 20);
+            ctx.fillStyle = "#142119";
+            ctx.fillText(label, l * w + 4, y + 15);
+        }
+    }
+
+    function stop(message = "Kamera belum aktif.", notify = true) {
+        const closed = session;
+        session = null;
+        clearTimeout(timer);
+        waiting = false;
+        stream?.getTracks().forEach(track => track.stop());
+        stream = null;
+        video.srcObject = null;
+        overlay.width = 0;
+        capture.width = 0;
+        screen.hidden = true;
+        button.textContent = "Start";
+        status.textContent = message;
+        if (closed && notify) send("stopped", closed);
+    }
+
+    function schedule(delay) {
+        clearTimeout(timer);
+        timer = setTimeout(takeFrame, delay);
+    }
+
+    function takeFrame() {
+        if (!session || !stream || waiting) return;
+        if (video.readyState < 2 || !video.videoWidth || !video.videoHeight) {
+            schedule(200);
+            return;
+        }
+        const scale = Math.min(1, 512 / Math.max(video.videoWidth, video.videoHeight));
+        capture.width = Math.round(video.videoWidth * scale);
+        capture.height = Math.round(video.videoHeight * scale);
+        capture.getContext("2d").drawImage(video, 0, 0, capture.width, capture.height);
+        const encoded = capture.toDataURL("image/jpeg", 0.74).split(",")[1];
+        capture.width = 0;
+        waiting = true;
+        nextCapture = performance.now() + 2500;
+        send("frame", { session, number: ++number, image: encoded });
+        timer = setTimeout(() => stop("Server belum membalas. Tekan Start untuk mencoba lagi."), 45000);
+    }
+
+    button.onclick = async () => {
+        if (session) return stop();
+        if (!navigator.mediaDevices?.getUserMedia) {
+            status.textContent = "Buka aplikasi melalui HTTPS agar kamera bisa diakses.";
+            return;
+        }
+        const opening = crypto.randomUUID();
+        session = opening;
+        number = 0;
+        button.textContent = "Stop";
+        status.textContent = "Menunggu izin kamera…";
+        try {
+            const camera = await navigator.mediaDevices.getUserMedia({
+                video: {facingMode: {ideal: "environment"}, width: {ideal: 640}, height: {ideal: 480}},
+                audio: false,
+            });
+            if (session !== opening || !root.isConnected) {
+                camera.getTracks().forEach(track => track.stop());
+                return;
+            }
+            stream = camera;
+            camera.getVideoTracks().forEach(track => {
+                track.addEventListener("ended", () => {
+                    if (session === opening) stop("Kamera terputus. Tekan Start untuk mencoba lagi.");
+                }, {once: true});
+            });
+            video.srcObject = camera;
+            screen.hidden = false;
+            await video.play();
+            if (session !== opening) return;
+            draw();
+            status.textContent = "Mencari pisang…";
+            schedule(2500);
+        } catch (error) {
+            if (session === opening) {
+                stop(error.name === "NotAllowedError"
+                    ? "Izin kamera ditolak. Izinkan kamera di pengaturan situs."
+                    : "Kamera belum bisa dibuka. Tutup aplikasi lain yang memakai kamera.");
+            }
+        }
+    };
+
+    function onPageHide() { stop("Kamera belum aktif.", false); }
+    window.addEventListener("pagehide", onPageHide);
+
+    return {
+        update(data, emit) {
+            send = emit;
+            if (!session || data?.session !== session || !waiting || data.ack !== number) return;
+            waiting = false;
+            status.textContent = {
+                detected: "Pisang terdeteksi",
+                missing: "Tidak ada pisang",
+                scanning: "Mencari pisang…",
+                error: "Gambar belum bisa dianalisis. Mencoba gambar berikutnya…",
+            }[data.status] || "Mencari pisang…";
+            draw(data.tracks);
+            schedule(Math.max(0, nextCapture - performance.now()));
+        },
+        dispose() {
+            window.removeEventListener("pagehide", onPageHide);
+            stop("Kamera belum aktif.", false);
+        },
+    };
+}
+
+export default function({ parentElement, data, setTriggerValue }) {
+    const root = parentElement.querySelector(".camera");
+    let camera = instances.get(root);
+    if (!camera) {
+        camera = makeCamera(root);
+        instances.set(root, camera);
+    }
+    camera.update(data, setTriggerValue);
+    return () => setTimeout(() => {
+        if (!root.isConnected) camera.dispose();
+    }, 0);
+}
+"""
+
+
+def show_browser_camera():
+    model_path = MODEL_DIR / "MobileNetV2.tflite"
+    if not model_path.is_file():
+        st.error("Model MobileNetV2 untuk kamera belum ditemukan.")
+        return
+
+    install_camera_styles()
+    component = st.components.v2.component(
+        "banana_periodic_camera", html=BROWSER_CAMERA_HTML, css=BROWSER_CAMERA_CSS, js=BROWSER_CAMERA_JS
+    )
+    key = "banana_cloud_camera"
+    result = st.session_state.get("browser_camera_result", {})
+    preview, results = st.columns([1.5, 1], gap="large")
+    with preview:
+        component(
+            key=key,
+            data={field: result.get(field) for field in ("session", "ack", "tracks", "status")},
+            on_frame_change=lambda: browser_camera_frame(key, str(model_path)),
+            on_stopped_change=lambda: stop_browser_camera(key),
+        )
+        st.caption("Kamera web · Gambar dianalisis sekitar setiap 2,5 detik.")
+    with results, st.container(key="camera_results"):
+        st.subheader("Prediksi kamera")
+        st.caption("MobileNetV2 · Maksimal 3 hasil.")
+        predictions = [(number, stage, score) for number, (stage, score) in result.get("stages", {}).items()]
+        show_camera_predictions(predictions)
+
+
 def show_live_camera():
     try:
         from streamlit_webrtc import webrtc_streamer
@@ -969,8 +1248,14 @@ if camera_tab.open:
     if st.session_state.pop("upload_tab_active", False):
         discard_uploaded_photos()
     with camera_tab:
-        show_live_camera()
+        app_url = getattr(st.context, "url", None)
+        host = urlsplit(app_url).hostname if app_url else None
+        if host and host.endswith(".streamlit.app"):
+            show_browser_camera()
+        else:
+            show_live_camera()
 else:
+    st.session_state.pop("browser_camera_result", None)
     closed_camera = st.session_state.pop("live_camera_frames", None)
     if closed_camera is not None:
         retire_camera_session(closed_camera)
