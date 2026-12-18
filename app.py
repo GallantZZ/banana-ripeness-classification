@@ -641,7 +641,6 @@ def show_live_camera():
                     key=frames.component_key,
                     media_stream_constraints={
                         "video": {
-                            "facingMode": {"ideal": "environment"},
                             "width": {"ideal": 512},
                             "height": {"ideal": 384},
                             "frameRate": {"ideal": 12},
@@ -656,6 +655,7 @@ def show_live_camera():
                         "style": {"width": "100%"},
                     },
                     translations={
+                        "select_device": "Pilih kamera",
                         "device_access_denied": "Izin kamera ditolak. Izinkan kamera di pengaturan situs browser.",
                         "device_not_available": "Kamera tidak tersedia. Pilih kamera lain atau tutup aplikasi yang sedang memakainya.",
                     },
